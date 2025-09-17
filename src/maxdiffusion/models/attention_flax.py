@@ -24,6 +24,7 @@ import jax.numpy as jnp
 from jax.experimental import shard_map
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel
+from jax.experimental.pallas.ops.tpu import splash_attention as splash_attention_lib # Added
 from einops import rearrange
 from .. import common_types, max_logging
 
@@ -296,6 +297,104 @@ def _tpu_flash_attention(
   return x
 
 
+def _tpu_splash_attention_wan(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    heads: int,
+    mesh: Mesh,
+    flash_block_sizes: BlockSizes,
+    dtype: jnp.dtype = jnp.float32,
+    is_self_attention: bool = True,
+) -> jax.Array:
+    """TPU Splash Attention optimized for Wan 2.1, with conditional sharding."""
+
+    block_q = flash_block_sizes.block_q
+    block_kv = flash_block_sizes.block_kv
+    block_kv_compute = flash_block_sizes.block_kv_compute or block_kv
+
+    # The function that will be sharded across devices.
+    def _attention_on_slices(q, k, v):
+        # Scale the query tensor. This happens on each device with its slice of data.
+        scale_factor = 1.0 / math.sqrt(q.shape[-1])
+        q = q * scale_factor
+
+        # Helper to pad to next multiple
+        def pad_to_multiple(x, multiple, axis):
+            seq_len = x.shape[axis]
+            pad_len = (multiple - seq_len % multiple) % multiple
+            if pad_len == 0:
+                return x, seq_len
+            pad_width = [(0, 0)] * x.ndim
+            pad_width[axis] = (0, pad_len)
+            return jnp.pad(x, pad_width), seq_len
+
+        # This function operates on a single item from the batch.
+        def kernel_3d(q_3d, k_3d, v_3d):
+            q_seq_len = q_3d.shape[1]
+            kv_seq_len = k_3d.shape[1]
+            num_heads_on_device = q_3d.shape[0]
+
+            q_3d_padded, q_orig_len = pad_to_multiple(q_3d, block_q, axis=1)
+            k_3d_padded, k_orig_len = pad_to_multiple(k_3d, block_kv, axis=1)
+            v_3d_padded, v_orig_len = pad_to_multiple(v_3d, block_kv, axis=1)
+
+            padded_q_seq_len = q_3d_padded.shape[1]
+            padded_kv_seq_len = k_3d_padded.shape[1]
+
+            block_sizes = splash_attention_lib.BlockSizes(
+                block_q=min(block_q, padded_q_seq_len),
+                block_kv=min(block_kv, padded_kv_seq_len),
+                block_kv_compute=min(block_kv_compute, padded_kv_seq_len),
+            )
+
+            mask = splash_attention_mask.FullMask(_shape=(padded_q_seq_len, padded_kv_seq_len))
+            multi_head_mask = splash_attention_mask.MultiHeadMask(masks=(mask,) * num_heads_on_device)
+
+            splash_kernel = splash_attention_lib.make_splash_mha(
+                mask=multi_head_mask, block_sizes=block_sizes, head_shards=1, q_seq_shards=1
+            )
+            # segment_ids=None assumes dense attention
+            out = splash_kernel(q_3d_padded, k_3d_padded, v_3d_padded, segment_ids=None)
+            # Remove padding if any
+            return out[:, :q_orig_len, :]
+
+        # Map the kernel over the batch dimension.
+        vmapped_kernel = jax.vmap(kernel_3d, in_axes=(0, 0, 0), out_axes=0)
+        return vmapped_kernel(q, k, v)
+
+    # Assuming maxdiffusion mesh_axes: ['data', 'fsdp', 'tensor']
+    # Array shapes are (B, H, S, D)
+    if is_self_attention:
+        # Self-attention: Correct Context Parallelism
+        # Shard the Head dimension (index 1) equally for Q, K, and V
+        partition_spec = PartitionSpec('data', ('fsdp', 'tensor'), None, None)
+        q_partition_spec = partition_spec
+        kv_partition_spec = partition_spec # Corrected: K and V must have the same head sharding as Q
+    else:
+        # Cross-attention: Q Sequence sharded on ('fsdp', 'tensor')
+        q_partition_spec = PartitionSpec('data', None, ('fsdp', 'tensor'), None)
+        # K and V are replicated
+        kv_partition_spec = PartitionSpec('data', None, None, None)
+
+    # Reshape to [B, H, S, D] for shard_map
+    query = _reshape_data_for_flash(query, heads)
+    key = _reshape_data_for_flash(key, heads)
+    value = _reshape_data_for_flash(value, heads)
+
+    sharded_attention_fn = shard_map.shard_map(
+        _attention_on_slices,
+        mesh=mesh,
+        in_specs=(q_partition_spec, kv_partition_spec, kv_partition_spec),
+        out_specs=q_partition_spec,
+        check_rep=False,
+    )
+
+    x = sharded_attention_fn(query, key, value)
+    x = _reshape_heads_to_head_dim(x)
+    return x
+
+
 def _apply_attention_dot(
     query: Array,
     key: Array,
@@ -419,6 +518,7 @@ def _apply_attention(
     axis_names_kv: AxisNames,
     flash_block_sizes: BlockSizes,
     dpa_layer: Callable,
+    is_self_attention: bool = True,
 ):
   """Routes to different attention kernels."""
   _check_attention_inputs(query, key, value)
@@ -447,6 +547,10 @@ def _apply_attention(
     )
   elif attention_kernel == "cudnn_flash_te":
     return _cudnn_flash_attention(query, key, value, heads, mesh, dpa_layer)
+  elif attention_kernel == "splash_wan":
+    return _tpu_splash_attention_wan(
+      query, key * scale, value, heads, mesh, flash_block_sizes, dtype, is_self_attention
+    )
   else:
     raise ValueError(f"Unexpected attention kernel {attention_kernel=}.")
 
@@ -574,6 +678,7 @@ class NNXAttentionOp(nnx.Module):
       flash_block_sizes: BlockSizes = None,
       dtype: DType = jnp.float32,
       quant: Quant = None,
+      is_self_attention: bool = True, # New flag
   ):
     self.dpa_layer = None
     if attention_kernel == "cudnn_flash_te":
@@ -593,6 +698,7 @@ class NNXAttentionOp(nnx.Module):
     self.flash_block_sizes = flash_block_sizes
     self.dtype = dtype
     self.quant = quant
+    self.is_self_attention = is_self_attention
 
   def apply_attention(self, query: Array, key: Array, value: Array):
     return _apply_attention(
@@ -613,6 +719,7 @@ class NNXAttentionOp(nnx.Module):
         axis_names_kv=self.axis_names_kv,
         flash_block_sizes=self.flash_block_sizes,
         dpa_layer=self.dpa_layer,
+        is_self_attention=self.is_self_attention,
     )
 
 
@@ -701,11 +808,12 @@ class FlaxWanAttention(nnx.Module):
       precision: jax.lax.Precision = None,
       qkv_bias: bool = False,
       quant: Quant = None,
+      is_self_attention: bool = True, # New flag
   ):
     if attention_kernel == "cudnn_flash_te":
       raise NotImplementedError(f"Wan 2.1 has not been tested with {attention_kernel}")
 
-    if attention_kernel in {"flash", "cudnn_flash_te"} and mesh is None:
+    if attention_kernel in {"flash", "cudnn_flash_te", "splash_wan"} and mesh is None:
       raise ValueError(f"The flash attention kernel requires a value for mesh, but mesh is {self.mesh}")
     self.dim_head = dim_head
     self.heads = heads
@@ -730,6 +838,7 @@ class FlaxWanAttention(nnx.Module):
         flash_block_sizes=flash_block_sizes,
         dtype=dtype,
         quant=quant,
+        is_self_attention=is_self_attention,
     )
     # None axes corresponds to the stacked weights across all blocks
     # because of the use of nnx.vmap and nnx.scan.
